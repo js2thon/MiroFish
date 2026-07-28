@@ -644,17 +644,32 @@ class SimulationRunner:
                     twitter_position = cls._read_action_log(
                         twitter_actions_log, twitter_position, state, "twitter"
                     )
-                
+
                 # 读取 Reddit 动作日志
                 if os.path.exists(reddit_actions_log):
                     reddit_position = cls._read_action_log(
                         reddit_actions_log, reddit_position, state, "reddit"
                     )
-                
+
                 # 更新状态
                 cls._save_run_state(state)
+
+                # 所有启用平台都已收到 simulation_end 事件后,模拟子进程会
+                # 进入"等待命令模式"以保持环境存活(供 ReportAgent 与模拟后
+                # 环境交互)。此时进程不会自行退出,monitor 的 while 循环将
+                # 一直阻塞,导致 finally 块的收尾(stop_updater + 置 COMPLETED)
+                # 永不执行,报告生成因 updater 仍存活而被 409 拒绝。
+                # 因此当所有平台完成时主动 break,让控制流进入 finally,
+                # 复用既有的 finalization 路径安全排空 Zep 写入队列并翻终态。
+                if cls._check_all_platforms_completed(state):
+                    logger.info(
+                        "所有平台已完成,退出监控循环进入收尾: %s",
+                        state.simulation_id,
+                    )
+                    break
+
                 time.sleep(2)
-            
+
             # 进程结束后，最后读取一次日志
             if os.path.exists(twitter_actions_log):
                 cls._read_action_log(twitter_actions_log, twitter_position, state, "twitter")
@@ -681,6 +696,11 @@ class SimulationRunner:
                     RunnerStatus.FAILED,
                 }:
                     manual_stop = simulation_id in cls._manual_stop_requests
+                    # 所有启用平台是否都已收到 simulation_end 事件。
+                    # monitor 在此为真时会主动 break 退出 while 循环,此时
+                    # 进程仍在"等待命令模式"中存活,returncode 为 None,
+                    # 不能仅凭 exit_code 判定成败。
+                    all_platforms_done = cls._check_all_platforms_completed(state)
                     desired_status = (
                         RunnerStatus.STOPPED
                         if manual_stop
@@ -690,7 +710,14 @@ class SimulationRunner:
                     if not manual_stop and monitor_error is not None:
                         desired_status = RunnerStatus.FAILED
                         error_message = str(monitor_error)
-                    elif not manual_stop and exit_code != 0:
+                    elif (
+                        not manual_stop
+                        and exit_code is not None
+                        and exit_code != 0
+                    ):
+                        # 仅当进程真正异常退出(非0返回码)才判失败。
+                        # exit_code 为 None 表示进程仍在运行(monitor 主动
+                        # break 或等待命令模式),由 all_platforms_done 决定。
                         desired_status = RunnerStatus.FAILED
                         main_log_path = os.path.join(sim_dir, "simulation.log")
                         error_info = ""
@@ -702,6 +729,21 @@ class SimulationRunner:
                             pass
                         error_message = (
                             f"进程退出码: {exit_code}, 错误: {error_info}"
+                        )
+                    elif all_platforms_done:
+                        # 所有平台已完成即视为模拟成功,无论进程是否
+                        # 已退出(monitor 主动 break 时进程仍在等待命令模式)。
+                        desired_status = (
+                            RunnerStatus.STOPPED
+                            if manual_stop
+                            else RunnerStatus.COMPLETED
+                        )
+                    elif exit_code is None:
+                        # 进程未退出且平台未全部完成,无法判定为成功,
+                        # 视为异常(monitor 异常退出循环的兜底)。
+                        desired_status = RunnerStatus.FAILED
+                        error_message = (
+                            "监控循环退出但进程仍在运行且平台未全部完成"
                         )
 
                     state.twitter_running = False
@@ -728,6 +770,24 @@ class SimulationRunner:
                             logger.error(f"停止图谱记忆更新器失败: {error}")
                             desired_status = RunnerStatus.FAILED
                             error_message = f"Zep图谱写入未完整完成: {error}"
+
+                    # monitor 主动 break 时进程仍在"等待命令模式"中存活,
+                    # 需主动终止以避免僵尸进程。仅在尚未进入终态时执行。
+                    if (
+                        process.poll() is None
+                        and desired_status in {
+                            RunnerStatus.COMPLETED,
+                            RunnerStatus.STOPPED,
+                        }
+                    ):
+                        try:
+                            cls._terminate_process(process, simulation_id)
+                        except Exception as error:
+                            logger.warning(
+                                "终止等待命令模式进程失败: %s, error=%s",
+                                simulation_id,
+                                error,
+                            )
 
                     state.runner_status = desired_status
                     state.error = error_message
