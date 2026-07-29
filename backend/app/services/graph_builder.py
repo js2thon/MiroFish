@@ -4,13 +4,22 @@
 """
 
 import hashlib
+import os
 import uuid
 import time
 import threading
 from typing import Dict, Any, List, Optional, Callable
 from dataclasses import dataclass
 
-from zep_cloud import BatchAddItem, EntityEdgeSourceTarget, NotFoundError
+# ZEP_BACKEND=graphiti 时不需要 zep_cloud 的本体类型,延迟导入避免强依赖
+_backend = os.environ.get("ZEP_BACKEND", "cloud").strip().lower()
+if _backend == "graphiti":
+    # 适配层接受任意带 .data/.type/.source_description 属性的对象,用 SimpleNamespace 即可
+    from types import SimpleNamespace as BatchAddItem
+    EntityEdgeSourceTarget = None  # graphiti 模式不用
+    NotFoundError = type("NotFoundError", (Exception,), {})  # 占位异常
+else:
+    from zep_cloud import BatchAddItem, EntityEdgeSourceTarget, NotFoundError
 
 from ..config import Config
 from ..models.task import TaskManager, TaskStatus
@@ -65,10 +74,15 @@ class GraphBuilderService:
     """
     
     def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or Config.ZEP_API_KEY
-        if not self.api_key:
-            raise ValueError("ZEP_API_KEY 未配置")
-        
+        # ZEP_BACKEND=graphiti 时无需 ZEP_API_KEY,复用 LLM 配置
+        backend = os.environ.get("ZEP_BACKEND", "cloud").strip().lower()
+        if backend != "graphiti":
+            self.api_key = api_key or Config.ZEP_API_KEY
+            if not self.api_key:
+                raise ValueError("ZEP_API_KEY 未配置")
+        else:
+            self.api_key = api_key or "graphiti-local"
+
         self.client = get_zep_client(self.api_key)
         self.task_manager = TaskManager()
     
@@ -315,8 +329,23 @@ class GraphBuilderService:
         import warnings
         from typing import Optional
         from pydantic import Field
+
+        # ZEP_BACKEND=graphiti 时跳过 zep_cloud 的本体类型构建,适配层直接缓存
+        # MiroFish 的 ontology dict,在 add_episode 时翻译成 Graphiti 的 entity_types。
+        backend = os.environ.get("ZEP_BACKEND", "cloud").strip().lower()
+        if backend == "graphiti":
+            entity_types = {e["name"]: e for e in ontology.get("entity_types", [])[:MAX_ONTOLOGY_TYPES]}
+            edge_defs = {e["name"]: e for e in ontology.get("edge_types", [])[:MAX_ONTOLOGY_TYPES]}
+            if entity_types or edge_defs:
+                self.client.graph.set_ontology(
+                    graph_ids=[graph_id],
+                    entities=entity_types,
+                    edges=edge_defs if edge_defs else None,
+                )
+            return
+
         from zep_cloud.external_clients.ontology import EntityModel, EntityText, EdgeModel
-        
+
         # 抑制 Pydantic v2 关于 Field(default=None) 的警告
         # 这是 Zep SDK 要求的用法，警告来自动态类创建，可以安全忽略
         warnings.filterwarnings('ignore', category=UserWarning, module='pydantic')
@@ -587,7 +616,7 @@ class GraphBuilderService:
             page = call_zep_read_with_retry(
                 lambda: self.client.batch.list_items(
                     batch_id=batch_id,
-                    limit=100,
+                    limit=10000,
                     cursor=cursor,
                 ),
                 operation_name=f"list batch items {batch_id}",

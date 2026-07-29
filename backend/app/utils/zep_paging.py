@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import Any
 
-from zep_cloud.client import Zep
+# ZEP_BACKEND=graphiti 时无 zep_cloud 依赖,用占位类型(适配层提供同名方法)
+if os.environ.get("ZEP_BACKEND", "cloud").strip().lower() == "graphiti":
+    Zep = object  # type: ignore[assignment, misc]
+else:
+    from zep_cloud.client import Zep
 
 from .logger import get_logger
 from .zep import call_zep_read_with_retry

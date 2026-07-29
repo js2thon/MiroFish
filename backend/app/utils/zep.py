@@ -8,8 +8,14 @@ from functools import lru_cache
 from typing import Any, Callable, TypeVar
 
 import httpx
-from zep_cloud.client import Zep
-from zep_cloud.core.api_error import ApiError as ZepApiError
+
+# ZEP_BACKEND=graphiti 时无 zep_cloud 依赖,延迟导入
+if os.environ.get("ZEP_BACKEND", "cloud").strip().lower() == "graphiti":
+    Zep = None  # type: ignore[assignment]
+    ZepApiError = type("ApiError", (Exception,), {"status_code": None, "headers": None})  # type: ignore[assignment]
+else:
+    from zep_cloud.client import Zep
+    from zep_cloud.core.api_error import ApiError as ZepApiError
 
 from ..config import Config
 from .logger import get_logger
@@ -25,7 +31,7 @@ ZEP_CLOUD_BASE_URL = "https://api.getzep.com/api/v2"
 ZEP_HTTP_REQUEST_TIMEOUT_SECONDS = 60.0
 # Zep ingestion is asynchronous and may take several minutes. Preserve the
 # original GraphBuilder deadline while keeping it separate from HTTP timeout.
-ZEP_INGESTION_WAIT_TIMEOUT_SECONDS = 600
+ZEP_INGESTION_WAIT_TIMEOUT_SECONDS = 12000
 MAX_ZEP_SEARCH_QUERY_CHARS = 400
 MAX_ZEP_SEARCH_RESULTS = 50
 
@@ -62,9 +68,27 @@ def _cached_zep_client(api_key: str, timeout: float) -> Zep:
     )
 
 
-def get_zep_client(api_key: str | None = None, timeout: float | None = None) -> Zep:
-    """Return a process-shared, explicitly configured Zep Cloud client."""
+@lru_cache(maxsize=1)
+def _cached_graphiti_client() -> "GraphitiGraphClient":
+    from .graphiti_client import GraphitiGraphClient
+    return GraphitiGraphClient()
 
+
+def get_zep_client(api_key: str | None = None, timeout: float | None = None):
+    """Return a process-shared graph memory client.
+
+    ZEP_BACKEND=graphiti 时返回本地 Graphiti 适配层(形状与 zep_cloud.Zep 一致),
+    否则返回 Zep Cloud 客户端。业务代码访问 client.graph.* / client.batch.* 即可,
+    两种后端接口同形,无需改动。
+    """
+
+    backend = os.environ.get("ZEP_BACKEND", "cloud").strip().lower()
+
+    if backend == "graphiti":
+        # 本地 Graphiti 后端:无需 ZEP_API_KEY/ZEP_API_URL,复用 LLM 配置
+        return _cached_graphiti_client()
+
+    # Zep Cloud 后端:保留原有 Cloud-only 守卫
     # zep-cloud gives ZEP_API_URL precedence even when base_url is explicit.
     # Reject it so this Cloud-only integration cannot silently target a
     # self-hosted or compatibility endpoint.
@@ -81,6 +105,7 @@ def get_zep_client(api_key: str | None = None, timeout: float | None = None) -> 
     if request_timeout <= 0:
         raise ValueError("Zep request timeout must be greater than 0")
     return _cached_zep_client(normalized_key, request_timeout)
+
 
 
 def clear_zep_client_cache() -> None:

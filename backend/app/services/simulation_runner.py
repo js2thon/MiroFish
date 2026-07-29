@@ -771,13 +771,16 @@ class SimulationRunner:
                             desired_status = RunnerStatus.FAILED
                             error_message = f"Zep图谱写入未完整完成: {error}"
 
-                    # monitor 主动 break 时进程仍在"等待命令模式"中存活,
-                    # 需主动终止以避免僵尸进程。仅在尚未进入终态时执行。
+                    # 手动停止(STOPPED)或失败(FAILED)时终止进程。
+                    # COMPLETED 时保留进程:模拟子进程仍在"等待命令模式"
+                    # 中存活,供 ReportAgent/Interview 与模拟后环境交互。
+                    # 进程的最终回收由 close_simulation_env(用户主动关闭)
+                    # 或 cleanup_all_simulations(服务器关闭)负责。
                     if (
                         process.poll() is None
                         and desired_status in {
-                            RunnerStatus.COMPLETED,
                             RunnerStatus.STOPPED,
+                            RunnerStatus.FAILED,
                         }
                     ):
                         try:
@@ -803,25 +806,32 @@ class SimulationRunner:
                     else:
                         logger.error(f"模拟失败: {simulation_id}, error={state.error}")
                 cls._manual_stop_requests.discard(simulation_id)
-            
-            # 清理进程资源
-            cls._processes.pop(simulation_id, None)
-            cls._action_queues.pop(simulation_id, None)
-            cls._monitor_threads.pop(simulation_id, None)
-            
-            # 关闭日志文件句柄
-            if simulation_id in cls._stdout_files:
-                try:
-                    cls._stdout_files[simulation_id].close()
-                except Exception:
-                    pass
-                cls._stdout_files.pop(simulation_id, None)
-            if simulation_id in cls._stderr_files and cls._stderr_files[simulation_id]:
-                try:
-                    cls._stderr_files[simulation_id].close()
-                except Exception:
-                    pass
-                cls._stderr_files.pop(simulation_id, None)
+
+            # COMPLETED 时进程仍在"等待命令模式"中存活,保留 _processes/
+            # _monitor_threads/_stdout_files 句柄供 Interview 使用,由
+            # close_simulation_env 或 cleanup_all_simulations 回收。
+            # STOPPED/FAILED 时进程已终止,立即回收资源。
+            if state.runner_status in {
+                RunnerStatus.STOPPED,
+                RunnerStatus.FAILED,
+            }:
+                cls._processes.pop(simulation_id, None)
+                cls._action_queues.pop(simulation_id, None)
+                cls._monitor_threads.pop(simulation_id, None)
+
+                # 关闭日志文件句柄
+                if simulation_id in cls._stdout_files:
+                    try:
+                        cls._stdout_files[simulation_id].close()
+                    except Exception:
+                        pass
+                    cls._stdout_files.pop(simulation_id, None)
+                if simulation_id in cls._stderr_files and cls._stderr_files[simulation_id]:
+                    try:
+                        cls._stderr_files[simulation_id].close()
+                    except Exception:
+                        pass
+                    cls._stderr_files.pop(simulation_id, None)
     
     @classmethod
     def _read_action_log(
@@ -1020,6 +1030,40 @@ class SimulationRunner:
                 logger.warning(f"进程组未响应 SIGTERM，强制终止: {simulation_id}")
                 os.killpg(pgid, signal.SIGKILL)
                 process.wait(timeout=5)
+
+    @classmethod
+    def _reap_simulation_process(cls, simulation_id: str, timeout: int = 10):
+        """
+        回收模拟进程资源
+
+        终止仍在存活的进程(等待命令模式),等待其退出,并清理
+        _processes/_monitor_threads/_stdout_files/_stderr_files 句柄。
+        用于 close_simulation_env 与 cleanup_all_simulations。
+
+        Args:
+            simulation_id: 模拟ID
+            timeout: 等待进程退出的超时时间(秒)
+        """
+        process = cls._processes.get(simulation_id)
+        if process is not None and process.poll() is None:
+            try:
+                cls._terminate_process(process, simulation_id, timeout=timeout)
+            except Exception as error:
+                logger.warning(
+                    "回收进程失败: %s, error=%s", simulation_id, error
+                )
+
+        cls._processes.pop(simulation_id, None)
+        cls._action_queues.pop(simulation_id, None)
+        cls._monitor_threads.pop(simulation_id, None)
+
+        for file_map in (cls._stdout_files, cls._stderr_files):
+            file_handle = file_map.pop(simulation_id, None)
+            if file_handle is not None:
+                try:
+                    file_handle.close()
+                except Exception:
+                    pass
     
     @classmethod
     def stop_simulation(cls, simulation_id: str) -> SimulationRunState:
@@ -1039,6 +1083,13 @@ class SimulationRunner:
                     RunnerStatus.FAILED,
                 }
             )
+            # COMPLETED 且进程仍存活(等待命令模式)时允许停止:
+            # 用户主动 /stop 应能关闭仍在等待命令的模拟环境。
+            completed_with_live_process = (
+                state.runner_status == RunnerStatus.COMPLETED
+                and cls._processes.get(simulation_id) is not None
+                and cls._processes[simulation_id].poll() is None
+            )
             if (
                 state.runner_status not in [
                     RunnerStatus.STARTING,
@@ -1047,6 +1098,7 @@ class SimulationRunner:
                     RunnerStatus.STOPPING,
                 ]
                 and not retrying_finalization
+                and not completed_with_live_process
             ):
                 raise ValueError(
                     f"模拟未在运行: {simulation_id}, status={state.runner_status}"
@@ -1954,20 +2006,28 @@ class SimulationRunner:
         sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
         if not os.path.exists(sim_dir):
             raise ValueError(f"模拟不存在: {simulation_id}")
-        
+
         ipc_client = SimulationIPCClient(sim_dir)
-        
+
         if not ipc_client.check_env_alive():
+            # 环境已关闭,但进程可能仍以"等待命令模式"存活
+            # (例如子进程异常退出但未更新 env_status)。回收进程
+            # 资源以避免僵尸进程。
+            cls._reap_simulation_process(simulation_id)
             return {
                 "success": True,
                 "message": "环境已经关闭"
             }
-        
+
         logger.info(f"发送关闭环境命令: simulation_id={simulation_id}")
-        
+
         try:
             response = ipc_client.send_close_env(timeout=timeout)
-            
+
+            # 等待命令模式的子进程收到 close_env 后会优雅退出。
+            # 回收进程资源,避免僵尸进程残留。
+            cls._reap_simulation_process(simulation_id)
+
             return {
                 "success": response.status.value == "completed",
                 "message": "环境关闭命令已发送",
@@ -1975,7 +2035,8 @@ class SimulationRunner:
                 "timestamp": response.timestamp
             }
         except TimeoutError:
-            # 超时可能是因为环境正在关闭
+            # 超时可能是因为环境正在关闭。强制回收进程资源。
+            cls._reap_simulation_process(simulation_id)
             return {
                 "success": True,
                 "message": "环境关闭命令已发送（等待响应超时，环境可能正在关闭）"

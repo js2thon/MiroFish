@@ -12,27 +12,23 @@ dependencies = [
     # 核心框架
     "flask>=3.0.0",
     "flask-cors>=6.0.0",
-    
     # LLM 相关
     "openai>=1.0.0",
-    
     # Zep Cloud
     "zep-cloud==3.25.0",
     "httpx>=0.27.0",
-    
     # OASIS 社交媒体模拟
     "camel-oasis==0.2.5",
     "camel-ai==0.2.78",
-    
     # 文件处理
     "PyMuPDF>=1.24.0",
     # 编码检测（支持非UTF-8编码的文本文件）
     "charset-normalizer>=3.0.0",
     "chardet>=5.0.0",
-    
     # 工具库
     "python-dotenv>=1.0.0",
     "pydantic>=2.0.0",
+    "graphiti-core[kuzu]>=0.29",
 ]
 
 [project.optional-dependencies]
@@ -54,3 +50,11 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
+
+[tool.uv]
+# camel-oasis==0.2.5 硬性 pin neo4j==5.23.0,但 graphiti-core>=0.29 需要 neo4j>=5.26.0。
+# oasis 实际只在 backend="neo4j" 时才用 neo4j(MiroFish 用默认 igraph backend),
+# neo4j 5.26 对 oasis 的 `from neo4j import GraphDatabase` 完全兼容,故强制升级。
+override-dependencies = [
+    "neo4j>=5.26.0",
+]

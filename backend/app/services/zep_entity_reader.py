@@ -3,9 +3,15 @@ Zep实体读取与过滤服务
 从Zep图谱中读取节点，筛选出符合预定义实体类型的节点
 """
 
+import os
 from typing import Dict, Any, List, Optional, Set, Callable, TypeVar
 from dataclasses import dataclass, field
-from zep_cloud import NotFoundError
+
+# ZEP_BACKEND=graphiti 时用占位异常
+if os.environ.get("ZEP_BACKEND", "cloud").strip().lower() == "graphiti":
+    NotFoundError = type("NotFoundError", (Exception,), {})
+else:
+    from zep_cloud import NotFoundError
 
 from ..config import Config
 from ..utils.logger import get_logger
@@ -78,10 +84,15 @@ class ZepEntityReader:
     """
     
     def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or Config.ZEP_API_KEY
-        if not self.api_key:
-            raise ValueError("ZEP_API_KEY 未配置")
-        
+        import os
+        backend = os.environ.get("ZEP_BACKEND", "cloud").strip().lower()
+        if backend != "graphiti":
+            self.api_key = api_key or Config.ZEP_API_KEY
+            if not self.api_key:
+                raise ValueError("ZEP_API_KEY 未配置")
+        else:
+            self.api_key = api_key or "graphiti-local"
+
         self.client = get_zep_client(self.api_key)
     
     def _call_with_retry(
